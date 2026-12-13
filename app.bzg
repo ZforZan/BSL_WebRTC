@@ -9,6 +9,8 @@ var server = http(443);     // HTTPS port (open https://localhost)
 // slots[] is the list of people in the call (one "seat" per person).
 // -1 means the seat is empty; any other number is that person's clientId.
 var slots = [-1, -1, -1, -1, -1];
+var joinedAt = [0, 0, 0, 0, 0];   // when each seat's person joined (milliseconds)
+var startMs = millis();           // when the server started
 
 // NOTE: in BSL, a "var" inside a function can overwrite a global variable
 // with the same name, so every function below uses its own variable names.
@@ -43,6 +45,26 @@ function peerList(exceptId) {
         }
     }
     return list;
+}
+
+// Turns milliseconds into "minutes:seconds", e.g. 754000 -> "12:34".
+function clockText(ms) {
+    var totalSecs = int(ms / 1000);
+    var mins = int(totalSecs / 60);
+    var secsLeft = totalSecs - mins * 60;
+    var pad = "";
+    if (secsLeft < 10) {
+        pad = "0";
+    }
+    return mins + ":" + pad + secsLeft;
+}
+
+// Time since the server started, for the log, e.g. "[12:34]".
+// (Function results are saved in variables before joining them into text,
+// because BSL can garble a line that calls several functions at once.)
+function stamp() {
+    var stampText = clockText(millis() - startMs);
+    return "[" + stampText + "]";
 }
 
 // Sends a message to everyone in the call except one person.
@@ -90,19 +112,24 @@ server.onConnect = function (clientId, path) {
         server.send(clientId, "{\"type\":\"welcome\",\"id\":" + clientId + ",\"peers\":[" + existing + "]}");
         // Tell everyone else that a new person joined.
         sendToOthers(clientId, "{\"type\":\"peer-joined\",\"peerId\":" + clientId + "}");
-        print("[join]  client " + clientId + " | in call: " + peerList(-1));
+        joinedAt[freeSeat] = millis();
+        var joinStamp = stamp();
+        var joinList = peerList(-1);
+        print(joinStamp + " [join]  client " + clientId + " | in call: " + joinList);
     }
 };
 
 // 2. RELAY: forward an offer, answer, ICE candidate or media update
 //    ONLY to the person named in its "to" field.
+//    A "ping" addressed to yourself comes straight back to you, so each
+//    browser can tell its connection to the server is still alive.
 server.onData = function (message, clientId) {
     if (seatOf(clientId) != -1) {
         var msg = parseJSON(message);
         var target = msg.to;
         // Only forward if the sender is honest about who they are
         // and the target is really in the call.
-        if (msg.from == clientId && target != clientId && seatOf(target) != -1) {
+        if (msg.from == clientId && seatOf(target) != -1) {
             server.send(target, message);
         }
     }
@@ -114,7 +141,11 @@ server.onDisconnect = function (clientId) {
     if (leftSeat != -1) {
         slots[leftSeat] = -1;
         sendToOthers(clientId, "{\"type\":\"peer-left\",\"peerId\":" + clientId + "}");
-        print("[leave] client " + clientId + " | in call: " + peerList(-1));
+        var stayedMs = millis() - joinedAt[leftSeat];
+        var leaveStamp = stamp();
+        var stayedText = clockText(stayedMs);
+        var leaveList = peerList(-1);
+        print(leaveStamp + " [leave] client " + clientId + " after " + stayedText + " | in call: " + leaveList);
     }
 };
 
