@@ -10,3 +10,6 @@ Thumbs.db
 
 # Downloaded BSL packages (reinstall anytime with: bzg install)
 lib/
+
+# TURN relay credentials (copy turn-config.example.js to turn-config.js)
+turn-config.js
