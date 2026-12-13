@@ -1,9 +1,63 @@
 include("lib/http.bzg");
 
-var server = http(443);
-var peer1 = -1;
-var peer2 = -1;
+// ==========================================
+// SETTINGS
+// ==========================================
+var maxPeople = 5;          // the most people allowed in one call
+var server = http(443);     // HTTPS port (open https://localhost)
 
+// slots[] is the list of people in the call (one "seat" per person).
+// -1 means the seat is empty; any other number is that person's clientId.
+var slots = [-1, -1, -1, -1, -1];
+
+// NOTE: in BSL, a "var" inside a function can overwrite a global variable
+// with the same name, so every function below uses its own variable names.
+
+// ==========================================
+// HELPER FUNCTIONS
+// ==========================================
+
+// Returns the seat number (0-4) that holds this clientId, or -1 if none.
+// seatOf(-1) finds the first EMPTY seat.
+function seatOf(id) {
+    var found = -1;
+    var s;
+    for (s = 0; s < maxPeople; s++) {
+        if (found == -1 && slots[s] == id) {
+            found = s;
+        }
+    }
+    return found;
+}
+
+// Builds the IDs of everyone in the call except one person, e.g. "3,5,8".
+function peerList(exceptId) {
+    var list = "";
+    var p;
+    for (p = 0; p < maxPeople; p++) {
+        if (slots[p] != -1 && slots[p] != exceptId) {
+            if (list != "") {
+                list = list + ",";
+            }
+            list = list + slots[p];
+        }
+    }
+    return list;
+}
+
+// Sends a message to everyone in the call except one person.
+function sendToOthers(senderId, text) {
+    var t;
+    for (t = 0; t < maxPeople; t++) {
+        if (slots[t] != -1 && slots[t] != senderId) {
+            server.send(slots[t], text);
+        }
+    }
+}
+
+// ==========================================
+// WEB PAGE
+// ==========================================
 server.get = function (path, request) {
     if (path == "/") {
         server.addHeader("Cache-Control: no-store");
@@ -13,51 +67,58 @@ server.get = function (path, request) {
     }
 };
 
+// ==========================================
+// WEBSOCKET SIGNALING
+// ==========================================
+
+// 1. JOIN: someone opened a WebSocket to /signal
 server.onConnect = function (clientId, path) {
+    var freeSeat = seatOf(-1);
     if (path != "/signal") {
         server.send(clientId, "invalid-path");
-    } else if (peer1 == -1) {
-        peer1 = clientId;
-        if (peer2 == -1) {
-            server.send(peer1, "waiting");
-        } else {
-            server.send(peer1, "ready");
-            server.send(peer2, "offer");
-        }
-    } else if (peer2 == -1) {
-        peer2 = clientId;
-        server.send(peer2, "ready");
-        server.send(peer1, "offer");
+    } else if (freeSeat == -1) {
+        server.send(clientId, "full");          // 6th person is turned away
     } else {
-        server.send(clientId, "full");
+        var existing = peerList(clientId);
+        slots[freeSeat] = clientId;
+        // Tell the newcomer their own ID and who is already in the call.
+        server.send(clientId, "{\"type\":\"welcome\",\"id\":" + clientId + ",\"peers\":[" + existing + "]}");
+        // Tell everyone else that a new person joined.
+        sendToOthers(clientId, "{\"type\":\"peer-joined\",\"peerId\":" + clientId + "}");
+        print("[join]  client " + clientId + " | in call: " + peerList(-1));
     }
 };
 
+// 2. RELAY: forward an offer, answer, ICE candidate or media update
+//    ONLY to the person named in its "to" field.
 server.onData = function (message, clientId) {
-    if (clientId == peer1 && peer2 != -1) {
-        server.send(peer2, message);
-    } else if (clientId == peer2 && peer1 != -1) {
-        server.send(peer1, message);
+    if (seatOf(clientId) != -1) {
+        var msg = parseJSON(message);
+        var target = msg.to;
+        // Only forward if the sender is honest about who they are
+        // and the target is really in the call.
+        if (msg.from == clientId && target != clientId && seatOf(target) != -1) {
+            server.send(target, message);
+        }
     }
 };
 
+// 3. LEAVE: someone closed the tab, clicked Leave, or lost connection
 server.onDisconnect = function (clientId) {
-    if (clientId == peer1) {
-        peer1 = -1;
-        if (peer2 != -1) {
-            server.send(peer2, "peer-left");
-        }
-    } else if (clientId == peer2) {
-        peer2 = -1;
-        if (peer1 != -1) {
-            server.send(peer1, "peer-left");
-        }
+    var leftSeat = seatOf(clientId);
+    if (leftSeat != -1) {
+        slots[leftSeat] = -1;
+        sendToOthers(clientId, "{\"type\":\"peer-left\",\"peerId\":" + clientId + "}");
+        print("[leave] client " + clientId + " | in call: " + peerList(-1));
     }
 };
 
+// ==========================================
+// START THE SERVER WITH HTTPS
+// ==========================================
 if (server.enableTLS("cert/cert.pem", "cert/key.pem") == -1) {
     print("TLS setup failed; the WebRTC server was not started.");
 } else {
-    print("WebRTC example listening on https://localhost");
+    print("WebRTC example listening on https://localhost (up to " + maxPeople + " people)");
     server.run();
 }
