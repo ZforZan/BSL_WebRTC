@@ -199,6 +199,38 @@
     @media (max-width: 700px) {                                           /* phones: chat covers the screen */
       #chat { position: fixed; inset: 0; z-index: 10; width: auto; height: auto; border-radius: 0; }
     }
+
+    /* ---------- 5. emoji reactions ---------- */
+    #react-wrap { position: relative; }
+    #react-menu {
+      position: absolute; bottom: calc(100% + 12px); left: 50%; transform: translateX(-50%); z-index: 5;
+      display: none; gap: .2rem; padding: .35rem; border-radius: 999px;
+      background: var(--surface-2); box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+    }
+    #react-menu.open { display: flex; }
+    #react-menu button {
+      width: 44px; height: 44px; border: 0; border-radius: 50%; background: none;
+      font-size: 1.45rem; line-height: 1; cursor: pointer;
+    }
+    #react-menu button:hover, #react-menu button:focus-visible { background: var(--surface); }
+    #react[aria-expanded="true"] .circle { background: var(--brand); color: white; }
+    .reaction {
+      position: absolute; bottom: 18%; z-index: 2; font-size: 3rem; pointer-events: none;
+      animation: float-up 2.4s ease-out forwards;
+    }
+    @keyframes float-up {
+      0%   { transform: translate(-50%, 0) scale(.5); opacity: 0; }
+      15%  { transform: translate(-50%, -12px) scale(1.15); opacity: 1; }
+      100% { transform: translate(-50%, -150px) scale(1); opacity: 0; }
+    }
+
+    /* ---------- 6. who is talking ---------- */
+    .tile.speaking { outline: 3px solid var(--brand); outline-offset: -3px; }
+    .tile.speaking .avatar span { animation: talk-pulse 1s ease-in-out infinite; }
+    @keyframes talk-pulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(124, 92, 255, .75); transform: scale(1); }
+      50%      { box-shadow: 0 0 0 18px rgba(124, 92, 255, 0); transform: scale(1.06); }
+    }
   </style>
 </head>
 <body>
@@ -277,6 +309,13 @@
       </span>
       <span class="label">Stop video</span>
     </button>
+    <div id="react-wrap">
+      <button id="react" class="ctrl" type="button" aria-haspopup="true" aria-expanded="false" disabled>
+        <span class="circle"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/></svg></span>
+        <span class="label">React</span>
+      </button>
+      <div id="react-menu" role="menu" aria-label="Send a reaction"></div>
+    </div>
     <button id="chat-toggle" class="ctrl" type="button" aria-pressed="false" disabled>
       <span class="circle">
         <svg class="icon" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>
@@ -311,6 +350,7 @@
     const localTile = $("local"), localVideo = localTile.querySelector("video");
     const chatToggle = $("chat-toggle"), chatClose = $("chat-close"), chatLog = $("chat-log");
     const chatForm = $("chat-form"), chatInput = $("chat-input"), chatBadge = $("chat-badge");
+    const reactBtn = $("react"), reactMenu = $("react-menu");
 
     // =========================================================
     // CALL STATE
@@ -414,6 +454,7 @@
         if (peers.get(peerId) !== entry) return;
         if (!entry.tile) entry.tile = createTile(peerId, entry);
         entry.tile.querySelector("video").srcObject = event.streams[0];
+        watchAudio(entry.tile, event.streams[0]);     // light up their tile when they talk
       };
 
       pc.onconnectionstatechange = () => {
@@ -433,7 +474,7 @@
       const entry = peers.get(peerId);
       if (!entry) return;
       entry.pc.close();
-      if (entry.tile) entry.tile.remove();
+      if (entry.tile) { unwatchAudio(entry.tile); entry.tile.remove(); }
       peers.delete(peerId);
       refreshCount();
     }
@@ -535,6 +576,8 @@
         applyRemoteInfo(peers.get(from), msg);  // they muted/unmuted or turned camera on/off
       } else if (msg.type === "chat" && peers.has(from)) {
         addChatMessage(msg.name || "Guest", String(msg.text || "").slice(0, 500), false);
+      } else if (msg.type === "reaction" && peers.has(from) && REACTIONS.includes(msg.emoji)) {
+        showReaction(peers.get(from).tile, msg.emoji);  // only emoji from our list are shown
       }
     }
 
@@ -556,7 +599,8 @@
         localTile.querySelector(".avatar span").textContent = initials(myName);
         setTileMedia(localTile, true, true);
         document.body.classList.add("in-call");
-        micBtn.disabled = camBtn.disabled = leaveBtn.disabled = chatToggle.disabled = false;
+        micBtn.disabled = camBtn.disabled = leaveBtn.disabled = chatToggle.disabled = reactBtn.disabled = false;
+        watchAudio(localTile, stream);                 // light up your own tile when you talk
         connectSignaling(myGeneration);
       } catch (error) {
         console.error("Could not start call:", error);
@@ -619,8 +663,10 @@
       localVideo.srcObject = null;
       document.body.classList.remove("in-call");
       joinBtn.disabled = false;
-      micBtn.disabled = camBtn.disabled = leaveBtn.disabled = chatToggle.disabled = true;
+      micBtn.disabled = camBtn.disabled = leaveBtn.disabled = chatToggle.disabled = reactBtn.disabled = true;
       clearChat();
+      setReactMenuOpen(false);
+      unwatchAudio(localTile);
       setToggle(micBtn, false, "Mute", "Unmute");
       setToggle(camBtn, false, "Stop video", "Start video");
       refreshCount();
@@ -713,6 +759,97 @@
       addChatMessage("You", text, true);
       chatInput.value = "";
     });
+
+    // =========================================================
+    // EMOJI REACTIONS (float up on the sender's tile for everyone)
+    // =========================================================
+    const REACTIONS = ["👍", "❤️", "😂", "👏", "🎉", "😮"];
+
+    for (const emoji of REACTIONS) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("role", "menuitem");
+      button.setAttribute("aria-label", `React ${emoji}`);
+      button.textContent = emoji;
+      button.addEventListener("click", () => sendReaction(emoji));
+      reactMenu.append(button);
+    }
+
+    function setReactMenuOpen(open) {
+      reactMenu.classList.toggle("open", open);
+      reactBtn.setAttribute("aria-expanded", String(open));
+    }
+
+    function showReaction(tile, emoji) {
+      if (!tile) return;
+      const bubble = document.createElement("span");
+      bubble.className = "reaction";
+      bubble.textContent = emoji;
+      bubble.style.left = `${30 + Math.random() * 40}%`;   // a little randomness so repeats don't stack
+      tile.append(bubble);
+      setTimeout(() => bubble.remove(), 2500);
+    }
+
+    function sendReaction(emoji) {
+      setReactMenuOpen(false);
+      if (myId === null) return;
+      showReaction(localTile, emoji);
+      for (const peerId of peers.keys()) sendTo(peerId, { type: "reaction", emoji });
+    }
+
+    reactBtn.addEventListener("click", event => {
+      event.stopPropagation();
+      setReactMenuOpen(!reactMenu.classList.contains("open"));
+    });
+    document.addEventListener("click", event => {
+      if (!event.target.closest("#react-wrap")) setReactMenuOpen(false);
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") setReactMenuOpen(false);
+    });
+
+    // =========================================================
+    // WHO IS TALKING (Web Audio volume meter for each tile)
+    // =========================================================
+    let audioCtx = null;
+    const meters = new Map();   // tile -> { stream, source, analyser, data, level }
+    const TALK_LEVEL = 0.035;   // volume (RMS) that counts as talking
+
+    function watchAudio(tile, mediaStream) {
+      if (!mediaStream || mediaStream.getAudioTracks().length === 0) return;
+      const current = meters.get(tile);
+      if (current && current.stream === mediaStream) return;   // already watching this stream
+      try {
+        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+        unwatchAudio(tile);
+        const source = audioCtx.createMediaStreamSource(mediaStream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 2048;   // ~45 ms of sound per check
+        source.connect(analyser);   // measure only; the <video> element plays the sound
+        meters.set(tile, { stream: mediaStream, source, analyser, data: new Uint8Array(analyser.fftSize), level: 0 });
+      } catch (error) {
+        console.warn("Talking indicator unavailable:", error);
+      }
+    }
+
+    function unwatchAudio(tile) {
+      const meter = meters.get(tile);
+      if (meter) { meter.source.disconnect(); meters.delete(tile); }
+      tile.classList.remove("speaking");
+    }
+
+    setInterval(() => {
+      for (const [tile, meter] of meters) {
+        if (!tile.isConnected) { unwatchAudio(tile); continue; }
+        meter.analyser.getByteTimeDomainData(meter.data);
+        let sum = 0;
+        for (const value of meter.data) { const x = (value - 128) / 128; sum += x * x; }
+        const rms = Math.sqrt(sum / meter.data.length);
+        meter.level = Math.max(rms, meter.level * 0.6);        // stays lit ~0.3 s after talking stops
+        tile.classList.toggle("speaking", meter.level > TALK_LEVEL);
+      }
+    }, 80);
 
     refreshCount();
   </script>
