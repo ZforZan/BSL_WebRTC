@@ -19,7 +19,7 @@ Forked from [msuiit-ph/BSL_WebRTC](https://github.com/msuiit-ph/BSL_WebRTC) for 
 
 | Name | GitHub Username | Contributions |
 | --- | --- | --- |
-| Zandrew I. Morano | [@ZforZan](https://github.com/ZforZan) | [e.g., Forked repo, .gitignore and SSL setup, merged pull requests] |
+| Zandrew I. Morano | [@ZforZan](https://github.com/ZforZan) | Project lead. Forked the repo and kept the SSL keys out of it (`.gitignore`). Built the 5-person signaling server (`app.bzg`) and WebRTC mesh client (`public/index.html`). Added chat, emoji reactions, talking indicator, screen sharing, light/dark theme, Sync King branding and auto-reconnect. Set up remote joining (Cloudflare tunnel, `tunnel-fix.js`, TURN relay). Hosted and tested the group calls. Set up the README structure. |
 | [Member 2] | [@username] | [e.g., Multi-participant signaling server in app.bzg] |
 | [Member 3] | [@username] | [e.g., Multi-peer WebRTC client logic in index.html] |
 | [Member 4] | [@username] | [e.g., UI/UX redesign: header, grid, control bar] |
