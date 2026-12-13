@@ -267,9 +267,23 @@
     function camOn() { return !!stream && stream.getVideoTracks().some(t => t.enabled); }
 
     // Send a message to ONE person (the server forwards it only to "to").
+    // BSL on Windows drops WebSocket messages bigger than about 4 KB, and an
+    // offer/answer from real Chrome is 6-8 KB. So big messages are sent in
+    // pieces, and the other browser joins them back together (see "chunk").
+    const MAX_MESSAGE = 3500;   // stay safely under BSL's ~4 KB limit
+    const PIECE = 1500;         // characters of the original message per piece
+    let chunkCounter = 0;
+    const incomingChunks = new Map(); // chunk id -> array of received pieces
+
     function sendTo(peerId, data) {
       if (!socket || socket.readyState !== WebSocket.OPEN) return;
-      socket.send(JSON.stringify({ ...data, to: peerId, from: myId, name: myName, audio: micOn(), video: camOn() }));
+      const text = JSON.stringify({ ...data, to: peerId, from: myId, name: myName, audio: micOn(), video: camOn() });
+      if (text.length <= MAX_MESSAGE) return socket.send(text);
+      const id = `${myId}-${++chunkCounter}`;
+      const total = Math.ceil(text.length / PIECE);
+      for (let i = 0; i < total; i++) {
+        socket.send(JSON.stringify({ type: "chunk", to: peerId, from: myId, id, i, total, data: text.slice(i * PIECE, (i + 1) * PIECE) }));
+      }
     }
 
     // =========================================================
@@ -403,6 +417,17 @@
 
       // Everything else was sent to me by another browser.
       if (msg.to !== myId) return;
+
+      // A big message that arrived in pieces: wait for all pieces, then rebuild it.
+      if (msg.type === "chunk") {
+        const parts = incomingChunks.get(msg.id) || [];
+        parts[msg.i] = msg.data;
+        incomingChunks.set(msg.id, parts);
+        if (parts.filter(p => p !== undefined).length < msg.total) return;
+        incomingChunks.delete(msg.id);
+        msg = JSON.parse(parts.join(""));
+        if (msg.to !== myId) return;
+      }
       const from = msg.from;
 
       if (msg.type === "offer") {
@@ -474,6 +499,7 @@
       if (socket) { socket.onclose = null; socket.close(); }
       socket = null;
       for (const peerId of [...peers.keys()]) removePeer(peerId);
+      incomingChunks.clear();
       if (stream) stream.getTracks().forEach(track => track.stop());
       stream = null;
       myId = null;
