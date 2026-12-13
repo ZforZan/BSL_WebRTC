@@ -1,0 +1,12 @@
+# Local SSL/TLS certificates and private keys
+cert/
+*.pem
+*.key
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Downloaded BSL packages (reinstall anytime with: bzg install)
+lib/
