@@ -81,8 +81,7 @@
     body.in-call #lobby { display: none; }
 
     /* ---------- 2. responsive video grid (1 to 5 tiles) ---------- */
-    #videos { display: none; gap: 1rem; width: 100%; max-width: 1400px; margin: 0 auto; }
-    body.in-call #videos { display: grid; }
+    #videos { display: grid; gap: 1rem; width: 100%; max-width: 1400px; margin: 0 auto; }
     #videos[data-count="1"] { grid-template-columns: minmax(0, 900px); justify-content: center; }
     #videos[data-count="2"], #videos[data-count="4"] { grid-template-columns: repeat(2, 1fr); }
     #videos[data-count="3"] { grid-template-columns: repeat(4, 1fr); }
@@ -154,6 +153,52 @@
     .ctrl[aria-pressed="true"] .when-off { display: block; }
     #leave .circle { background: var(--danger); color: white; width: 64px; border-radius: 999px; }
     .ctrl:disabled { opacity: .4; cursor: default; }
+
+    /* ---------- 4. in-call chat panel ---------- */
+    #stage { display: none; gap: 1rem; width: 100%; align-items: flex-start; }
+    body.in-call #stage { display: flex; }
+    #stage #videos { flex: 1; min-width: 0; }
+    #chat {
+      display: none; flex-direction: column; flex: none; width: 340px;
+      height: calc(100vh - 200px); position: sticky; top: 1rem;
+      background: var(--surface); border: 1px solid var(--surface-2); border-radius: var(--radius);
+    }
+    body.in-call.chat-open #chat { display: flex; }
+    .chat-head {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: .8rem 1rem; border-bottom: 1px solid var(--surface-2);
+    }
+    .chat-head h2 { margin: 0; font-size: 1rem; }
+    #chat-close { background: none; border: 0; color: var(--muted); font-size: 1.5rem; line-height: 1; cursor: pointer; }
+    #chat-log { flex: 1; overflow-y: auto; padding: 1rem; display: flex; flex-direction: column; gap: .6rem; }
+    .chat-empty { margin: auto 0; text-align: center; color: var(--muted); font-size: .85rem; }
+    .msg {
+      align-self: flex-start; max-width: 85%; padding: .5rem .75rem; border-radius: 14px;
+      background: var(--surface-2); font-size: .9rem; overflow-wrap: anywhere;
+    }
+    .msg .who { display: block; margin-bottom: .15rem; font-size: .72rem; color: var(--muted); }
+    .msg.mine { align-self: flex-end; background: var(--brand); color: white; }
+    .msg.mine .who { color: rgba(255, 255, 255, .75); }
+    #chat-form { display: flex; gap: .5rem; padding: .75rem; border-top: 1px solid var(--surface-2); }
+    #chat-input {
+      flex: 1; min-width: 0; padding: .65rem .8rem; border-radius: 10px;
+      border: 1px solid var(--surface-2); background: var(--bg); color: var(--text); font: inherit;
+    }
+    #chat-send {
+      padding: .65rem .9rem; border: 0; border-radius: 10px; cursor: pointer;
+      background: var(--brand); color: white; font: inherit; font-weight: 600;
+    }
+    .ctrl .circle { position: relative; }
+    #chat-toggle[aria-pressed="true"] .circle { background: var(--brand); color: white; }
+    #chat-badge {
+      position: absolute; top: -2px; right: -2px; min-width: 20px; height: 20px; padding: 0 5px;
+      display: none; place-items: center; border-radius: 999px;
+      background: var(--danger); color: white; font-size: .7rem; font-weight: 700;
+    }
+    #chat-badge.show { display: grid; }
+    @media (max-width: 700px) {                                           /* phones: chat covers the screen */
+      #chat { position: fixed; inset: 0; z-index: 10; width: auto; height: auto; border-radius: 0; }
+    }
   </style>
 </head>
 <body>
@@ -186,6 +231,7 @@
       </form>
     </section>
 
+    <div id="stage">
     <!-- 2. VIDEO GRID: one tile per person -->
     <div id="videos" data-count="1">
       <figure class="tile" id="local" data-video="on" data-audio="on">
@@ -196,6 +242,22 @@
           <span class="name">You</span>
         </figcaption>
       </figure>
+    </div>
+
+    <!-- 4. IN-CALL CHAT PANEL -->
+    <aside id="chat" aria-label="In-call chat">
+      <div class="chat-head">
+        <h2>In-call chat</h2>
+        <button id="chat-close" type="button" aria-label="Close chat">&times;</button>
+      </div>
+      <div id="chat-log" aria-live="polite">
+        <p class="chat-empty">Messages are seen only by people in the call right now.</p>
+      </div>
+      <form id="chat-form" autocomplete="off">
+        <input id="chat-input" type="text" maxlength="500" placeholder="Type a message..." aria-label="Chat message">
+        <button id="chat-send" type="submit">Send</button>
+      </form>
+    </aside>
     </div>
   </main>
 
@@ -214,6 +276,13 @@
         <svg class="icon when-off" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="M16 10l5-3v10l-5-3zM3 3l18 18"/></svg>
       </span>
       <span class="label">Stop video</span>
+    </button>
+    <button id="chat-toggle" class="ctrl" type="button" aria-pressed="false" disabled>
+      <span class="circle">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>
+        <span id="chat-badge" aria-label="Unread messages"></span>
+      </span>
+      <span class="label">Chat</span>
     </button>
     <button id="leave" class="ctrl" type="button" disabled>
       <span class="circle"><svg class="icon" viewBox="0 0 24 24"><path d="M14 4h5v16h-5M10 8l-4 4 4 4M6 12h10"/></svg></span>
@@ -240,6 +309,8 @@
     const micBtn = $("mic"), camBtn = $("cam"), leaveBtn = $("leave");
     const statusEl = $("status"), countEl = $("count"), videos = $("videos");
     const localTile = $("local"), localVideo = localTile.querySelector("video");
+    const chatToggle = $("chat-toggle"), chatClose = $("chat-close"), chatLog = $("chat-log");
+    const chatForm = $("chat-form"), chatInput = $("chat-input"), chatBadge = $("chat-badge");
 
     // =========================================================
     // CALL STATE
@@ -462,6 +533,8 @@
         else entry.queue.push(msg.candidate);   // per-peer ICE candidate queue
       } else if (msg.type === "media" && peers.has(from)) {
         applyRemoteInfo(peers.get(from), msg);  // they muted/unmuted or turned camera on/off
+      } else if (msg.type === "chat" && peers.has(from)) {
+        addChatMessage(msg.name || "Guest", String(msg.text || "").slice(0, 500), false);
       }
     }
 
@@ -483,7 +556,7 @@
         localTile.querySelector(".avatar span").textContent = initials(myName);
         setTileMedia(localTile, true, true);
         document.body.classList.add("in-call");
-        micBtn.disabled = camBtn.disabled = leaveBtn.disabled = false;
+        micBtn.disabled = camBtn.disabled = leaveBtn.disabled = chatToggle.disabled = false;
         connectSignaling(myGeneration);
       } catch (error) {
         console.error("Could not start call:", error);
@@ -546,7 +619,8 @@
       localVideo.srcObject = null;
       document.body.classList.remove("in-call");
       joinBtn.disabled = false;
-      micBtn.disabled = camBtn.disabled = leaveBtn.disabled = true;
+      micBtn.disabled = camBtn.disabled = leaveBtn.disabled = chatToggle.disabled = true;
+      clearChat();
       setToggle(micBtn, false, "Mute", "Unmute");
       setToggle(camBtn, false, "Stop video", "Start video");
       refreshCount();
@@ -581,6 +655,63 @@
       stream.getVideoTracks().forEach(t => (t.enabled = !t.enabled));
       setToggle(camBtn, !camOn(), "Stop video", "Start video");
       shareMediaState();
+    });
+
+    // =========================================================
+    // IN-CALL TEXT CHAT (sent to each person through the WebSocket)
+    // =========================================================
+    let unread = 0;
+    const EMPTY_CHAT = '<p class="chat-empty">Messages are seen only by people in the call right now.</p>';
+
+    function showUnread() {
+      chatBadge.textContent = unread > 9 ? "9+" : String(unread);
+      chatBadge.classList.toggle("show", unread > 0);
+    }
+
+    function setChatOpen(open) {
+      document.body.classList.toggle("chat-open", open);
+      chatToggle.setAttribute("aria-pressed", String(open));
+      if (open) {
+        unread = 0;
+        showUnread();
+        chatLog.scrollTop = chatLog.scrollHeight;
+        chatInput.focus();
+      }
+    }
+
+    function addChatMessage(who, text, mine) {
+      const empty = chatLog.querySelector(".chat-empty");
+      if (empty) empty.remove();
+      const item = document.createElement("div");
+      item.className = mine ? "msg mine" : "msg";
+      const label = document.createElement("span");
+      label.className = "who";
+      label.textContent = `${who} · ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+      item.append(label, document.createTextNode(text));   // textContent only: no HTML from others
+      chatLog.append(item);
+      chatLog.scrollTop = chatLog.scrollHeight;
+      if (!mine && !document.body.classList.contains("chat-open")) {
+        unread++;
+        showUnread();
+      }
+    }
+
+    function clearChat() {
+      chatLog.innerHTML = EMPTY_CHAT;
+      unread = 0;
+      showUnread();
+      setChatOpen(false);
+    }
+
+    chatToggle.addEventListener("click", () => setChatOpen(!document.body.classList.contains("chat-open")));
+    chatClose.addEventListener("click", () => setChatOpen(false));
+    chatForm.addEventListener("submit", event => {
+      event.preventDefault();
+      const text = chatInput.value.trim();
+      if (!text || myId === null) return;
+      for (const peerId of peers.keys()) sendTo(peerId, { type: "chat", text });
+      addChatMessage("You", text, true);
+      chatInput.value = "";
     });
 
     refreshCount();
