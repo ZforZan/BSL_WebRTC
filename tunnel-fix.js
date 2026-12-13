@@ -3,7 +3,8 @@
 // Why: BSL's http library only accepts the header "Sec-WebSocket-Key" spelled
 // exactly like that. Cloudflare's tunnel sends "Sec-Websocket-Key" (lowercase s),
 // so BSL ignores the request and remote people get disconnected.
-// This helper sits between the tunnel and BSL and fixes the spelling.
+// This helper sits between the tunnel and BSL, fixes the spelling, and passes
+// call messages to BSL one complete message at a time (see takeCompleteFrames).
 //
 // Use:  1. bzg run                       (BSL server on https://localhost:443)
 //       2. node tunnel-fix.js             (this helper on http://localhost:8080)
@@ -31,17 +32,34 @@ function fixHeaders(head) {
   }).join("\r\n");
 }
 
+// Tunnels deliver data in arbitrary chunks, while BSL on Windows reads each
+// WebSocket message in one small read (it drops messages over about 4 KB).
+// So after the upgrade, we hand BSL one complete message (frame) at a time.
+function takeCompleteFrames(buf, write) {
+  while (buf.length >= 2) {
+    let len = buf[1] & 0x7f, off = 2;
+    if (len === 126) { if (buf.length < 4) break; len = buf.readUInt16BE(2); off = 4; }
+    else if (len === 127) { if (buf.length < 10) break; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+    if (buf[1] & 0x80) off += 4;                    // masking key
+    if (buf.length < off + len) break;              // wait for the rest of this frame
+    write(buf.subarray(0, off + len));
+    buf = buf.subarray(off + len);
+  }
+  return buf;                                       // leftover partial frame
+}
+
 net.createServer(client => {
   const server = tls.connect({ host: BSL_HOST, port: BSL_PORT, rejectUnauthorized: false, servername: "localhost" });
   let buffer = Buffer.alloc(0);
   let bodyLeft = 0;       // bytes of a request body still to pass through
-  let raw = false;        // true after a WebSocket upgrade: just pass bytes through
+  let raw = false;        // true after a WebSocket upgrade: forward whole frames only
+  const sendFrame = frame => server.write(Buffer.from(frame));
 
   client.on("data", chunk => {
-    if (raw) return server.write(chunk);
     buffer = Buffer.concat([buffer, chunk]);
+    if (raw) { buffer = takeCompleteFrames(buffer, sendFrame); return; }
     while (buffer.length) {
-      if (raw) { server.write(buffer); buffer = Buffer.alloc(0); break; }
+      if (raw) { buffer = takeCompleteFrames(buffer, sendFrame); break; }
       if (bodyLeft > 0) {
         const part = buffer.subarray(0, bodyLeft);
         server.write(part);
