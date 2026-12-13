@@ -422,6 +422,12 @@
     let reconnectAttempts = 0;        // >0 while we are rejoining after a dropped connection
     let keepAliveTimer = null;        // sends a small "ping" so tunnels don't close a quiet connection
     let screenTrack = null;           // your shared screen while screen sharing is on
+    let myUid = "";                   // random name for this browser that stays the same if the server connection drops
+    let reconnectTimer = null;        // waiting to try the server again
+    let lostSince = 0;                // when the server connection dropped (0 = connected)
+    let lastPong = 0;                 // when the server last echoed our ping back
+    let wakeLock = null;              // keeps a phone's screen from turning off during the call
+    const pendingRebinds = new Map(); // peerId -> timer, while we wait for "rebind-ok" / "rebind-no"
 
     function setStatus(text, state) {
       statusEl.textContent = text;
@@ -429,7 +435,7 @@
     }
 
     function refreshCount() {
-      const people = myId === null ? 0 : peers.size + 1;
+      const people = stream ? peers.size + 1 : 0;
       countEl.innerHTML = `Active Participants: <strong>${people} / ${MAX_PEOPLE}</strong>`;
       videos.dataset.count = String(videos.children.length);
     }
@@ -454,14 +460,19 @@
     const incomingChunks = new Map(); // chunk id -> array of received pieces
 
     function sendTo(peerId, data) {
-      if (!socket || socket.readyState !== WebSocket.OPEN) return;
-      const text = JSON.stringify({ ...data, to: peerId, from: myId, name: myName, audio: micOn(), video: videoOn(), sharing: !!screenTrack });
+      if (typeof peerId !== "number" || myId === null || !socket || socket.readyState !== WebSocket.OPEN) return;
+      const text = JSON.stringify({ ...data, to: peerId, from: myId, uid: myUid, name: myName, audio: micOn(), video: videoOn(), sharing: !!screenTrack });
       if (text.length <= MAX_MESSAGE) return socket.send(text);
       const id = `${myId}-${++chunkCounter}`;
       const total = Math.ceil(text.length / PIECE);
       for (let i = 0; i < total; i++) {
         socket.send(JSON.stringify({ type: "chunk", to: peerId, from: myId, id, i, total, data: text.slice(i * PIECE, (i + 1) * PIECE) }));
       }
+    }
+
+    // Send to everyone we can currently reach through the server.
+    function sendToAll(data) {
+      for (const entry of peers.values()) if (entry.id !== null) sendTo(entry.id, data);
     }
 
     // =========================================================
@@ -499,35 +510,42 @@
     // =========================================================
     // ONE RTCPeerConnection PER REMOTE PERSON (the mesh)
     // =========================================================
+    // entry.id  = their clientId on the server (null while their server connection is down)
+    // entry.uid = their browser's random name, used to find them again after a reconnect
+    // entry.key = where the entry is stored in "peers" (the id, or "held:<uid>")
     function createPeer(peerId, name) {
+      removePeer(peerId);                     // replace any older connection to this person
       const pc = new RTCPeerConnection({ iceServers });
-      const entry = { pc, queue: [], tile: null, name: name || "Guest", audio: true, video: true, sharing: false };
+      const entry = { id: peerId, key: peerId, uid: null, pc, queue: [], tile: null, name: name || "Guest", audio: true, video: true, sharing: false, repairTimer: null };
       peers.set(peerId, entry);
       stream.getAudioTracks().forEach(track => pc.addTrack(track, stream));
       const video = outgoingVideo();          // camera, or your screen if you are sharing
       if (video) pc.addTrack(video, stream);
 
       pc.onicecandidate = event => {
-        if (peers.get(peerId) === entry && event.candidate) {
-          sendTo(peerId, { type: "candidate", candidate: event.candidate });
+        if (peers.get(entry.key) === entry && entry.id !== null && event.candidate) {
+          sendTo(entry.id, { type: "candidate", candidate: event.candidate });
         }
       };
 
       // Their video arrived: create their tile now (once) and show it.
       pc.ontrack = event => {
-        if (peers.get(peerId) !== entry) return;
+        if (peers.get(entry.key) !== entry) return;
         if (!entry.tile) entry.tile = createTile(peerId, entry);
         entry.tile.querySelector("video").srcObject = event.streams[0];
         watchAudio(entry.tile, event.streams[0]);     // light up their tile when they talk
       };
 
       pc.onconnectionstatechange = () => {
-        if (peers.get(peerId) !== entry || !entry.tile) return;
+        if (peers.get(entry.key) !== entry) return;
         const s = pc.connectionState;
-        entry.tile.dataset.conn = s;
-        entry.tile.querySelector(".conn").textContent =
-          s === "connected" ? "Connected" : s === "failed" ? "Connection failed" :
-          s === "disconnected" ? "Reconnecting..." : "Connecting...";
+        if (entry.tile) {
+          entry.tile.dataset.conn = s;
+          entry.tile.querySelector(".conn").textContent =
+            s === "connected" ? "Connected" : s === "failed" ? "Connection failed" :
+            s === "disconnected" ? "Reconnecting..." : "Connecting...";
+        }
+        watchVideoLink(entry);
       };
 
       refreshCount();
@@ -537,6 +555,7 @@
     function removePeer(peerId) {
       const entry = peers.get(peerId);
       if (!entry) return;
+      clearTimeout(entry.repairTimer);
       entry.pc.close();
       if (entry.tile) { unwatchAudio(entry.tile); entry.tile.remove(); }
       peers.delete(peerId);
@@ -548,8 +567,86 @@
       while (entry.queue.length) await entry.pc.addIceCandidate(entry.queue.shift());
     }
 
+    // =========================================================
+    // STAYING CONNECTED
+    // The video goes straight between browsers; the server is only needed to
+    // set calls up. So if someone's server connection drops, their video keeps
+    // going, and when they are back we just link them up again ("rebind").
+    // =========================================================
+    function findByUid(uid) {
+      if (!uid) return null;
+      for (const entry of peers.values()) if (entry.uid === uid) return entry;
+      return null;
+    }
+
+    function videoLinkWorks(entry) {
+      const s = entry.pc.connectionState;
+      return s === "connected" || s === "disconnected";   // "disconnected" often recovers by itself
+    }
+
+    // Store an entry under a new key: their new clientId, or "held:<uid>".
+    function moveEntry(entry, newKey) {
+      if (entry.key !== newKey) {
+        if (peers.has(newKey)) removePeer(newKey);
+        peers.delete(entry.key);
+        entry.key = newKey;
+        peers.set(newKey, entry);
+      }
+      entry.id = typeof newKey === "number" ? newKey : null;
+      watchVideoLink(entry);                  // re-check the link now that we can (or can't) reach them
+    }
+
+    // Their server id is no longer valid, but the video still works: keep it.
+    function holdPeer(entry) { moveEntry(entry, `held:${entry.uid}`); }
+
+    // If two entries turn out to be the same person, keep only the newest.
+    function dropOlderCopy(entry) {
+      const older = findByUid(entry.uid);
+      if (older && older !== entry) removePeer(older.key);
+    }
+
+    // If a video link breaks (Wi-Fi switch, relay hiccup), build a fresh one.
+    // Only one side starts it, so both browsers don't call at the same time.
+    function watchVideoLink(entry) {
+      clearTimeout(entry.repairTimer);
+      const s = entry.pc.connectionState;
+      if (s !== "failed" && s !== "disconnected" && s !== "closed") return;
+      if (entry.id === null) {                // held: we can't reach them through the server right now
+        entry.repairTimer = setTimeout(() => {
+          if (peers.get(entry.key) === entry && entry.pc.connectionState !== "connected") removePeer(entry.key);
+        }, s === "disconnected" ? 8000 : 0);
+        return;
+      }
+      const iStart = !entry.uid || myUid < entry.uid;
+      const wait = s === "failed" ? (iStart ? 500 : 20000) : (iStart ? 8000 : 28000);
+      entry.repairTimer = setTimeout(() => {
+        if (peers.get(entry.key) !== entry || entry.pc.connectionState === "connected") return;
+        callPeer(entry.id, generation).catch(error => console.error("Repair failed:", error));
+      }, wait);
+    }
+
+    // Ask someone if they still have a working video link with us.
+    function askToRebind(peerId, myGeneration) {
+      sendTo(peerId, { type: "rebind" });
+      pendingRebinds.set(peerId, setTimeout(() => {   // no answer (older page?): just call them
+        pendingRebinds.delete(peerId);
+        if (myGeneration === generation && !peers.has(peerId)) callPeer(peerId, myGeneration).catch(() => {});
+      }, 5000));
+    }
+
+    function settleRebind(peerId) {
+      clearTimeout(pendingRebinds.get(peerId));
+      pendingRebinds.delete(peerId);
+    }
+
+    function clearRebinds() {
+      for (const timer of pendingRebinds.values()) clearTimeout(timer);
+      pendingRebinds.clear();
+    }
+
     // Update name + mic/camera icons from any message the person sends.
     function applyRemoteInfo(entry, msg) {
+      if (msg.uid && !entry.uid) entry.uid = msg.uid;
       if (msg.name) entry.name = msg.name;
       if (typeof msg.audio === "boolean") entry.audio = msg.audio;
       if (typeof msg.video === "boolean") entry.video = msg.video;
@@ -585,10 +682,17 @@
       if (msg.type === "welcome") {               // I'm in. Call everyone already here.
         myId = msg.id;
         reconnectAttempts = 0;
+        lostSince = 0;
+        lastPong = 0;
         startKeepAlive();
         refreshCount();
-        setStatus(msg.peers.length ? "Connecting..." : "Live, waiting for others", msg.peers.length ? "connecting" : "live");
-        for (const peerId of msg.peers) await callPeer(peerId, myGeneration);
+        const keptVideo = peers.size > 0;         // video links that survived a dropped connection
+        if (keptVideo) setStatus("Live", "live");
+        else setStatus(msg.peers.length ? "Connecting..." : "Live, waiting for others", msg.peers.length ? "connecting" : "live");
+        for (const peerId of msg.peers) {
+          if (keptVideo) askToRebind(peerId, myGeneration);
+          else await callPeer(peerId, myGeneration);
+        }
         return;
       }
       if (msg.type === "peer-joined") {           // they will send me an offer
@@ -596,9 +700,15 @@
         return;
       }
       if (msg.type === "peer-left") {
-        const who = peers.has(msg.peerId) ? peers.get(msg.peerId).name : "Someone";
+        const entry = peers.get(msg.peerId);
+        if (!entry) return;
+        if (entry.uid && videoLinkWorks(entry)) { // only their server connection dropped
+          holdPeer(entry);
+          setStatus(`Live, ${entry.name} is reconnecting...`, "live");
+          return;
+        }
         removePeer(msg.peerId);
-        setStatus(`Live, ${who} left`, "live");
+        setStatus(`Live, ${entry.name} left`, "live");
         return;
       }
 
@@ -617,9 +727,12 @@
       }
       const from = msg.from;
 
+      if (msg.type === "ping") { lastPong = Date.now(); return; }  // our own ping, echoed by the server
+
       if (msg.type === "offer") {
         const entry = createPeer(from, msg.name);
         applyRemoteInfo(entry, msg);
+        dropOlderCopy(entry);
         await entry.pc.setRemoteDescription(msg.description);
         if (myGeneration !== generation || peers.get(from) !== entry) return;
         await flushQueue(entry);
@@ -630,6 +743,7 @@
       } else if (msg.type === "answer" && peers.has(from)) {
         const entry = peers.get(from);
         applyRemoteInfo(entry, msg);
+        dropOlderCopy(entry);
         await entry.pc.setRemoteDescription(msg.description);
         if (myGeneration !== generation || peers.get(from) !== entry) return;
         await flushQueue(entry);
@@ -644,6 +758,31 @@
         addChatMessage(msg.name || "Guest", String(msg.text || "").slice(0, 500), false);
       } else if (msg.type === "reaction" && peers.has(from) && REACTIONS.includes(msg.emoji)) {
         showReaction(peers.get(from).tile, msg.emoji);  // only emoji from our list are shown
+      } else if (msg.type === "bye" && peers.has(from)) {  // they clicked Leave
+        const who = peers.get(from).name;
+        removePeer(from);
+        setStatus(`Live, ${who} left`, "live");
+      } else if (msg.type === "rebind") {         // someone came back after their connection dropped
+        const entry = findByUid(msg.uid);
+        if (entry && videoLinkWorks(entry)) {
+          moveEntry(entry, from);
+          applyRemoteInfo(entry, msg);
+          sendTo(from, { type: "rebind-ok" });
+          setStatus(`Live, ${entry.name} is back`, "live");
+        } else {
+          if (entry) removePeer(entry.key);
+          sendTo(from, { type: "rebind-no" });    // they will call us again
+        }
+      } else if (msg.type === "rebind-ok") {      // our video link with them still works
+        settleRebind(from);
+        const entry = findByUid(msg.uid);
+        if (entry) { moveEntry(entry, from); applyRemoteInfo(entry, msg); }
+        else await callPeer(from, myGeneration);
+      } else if (msg.type === "rebind-no") {      // no working link: start a new one
+        settleRebind(from);
+        const entry = findByUid(msg.uid);
+        if (entry) removePeer(entry.key);
+        await callPeer(from, myGeneration);
       }
     }
 
@@ -660,6 +799,8 @@
         const acquired = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
         if (myGeneration !== generation) { acquired.getTracks().forEach(t => t.stop()); return; }
         stream = acquired;
+        myUid = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)).slice(0, 12);
+        keepScreenOn();
         localVideo.srcObject = stream;
         setTileName(localTile, `${myName} (You)`);
         localTile.querySelector(".avatar span").textContent = initials(myName);
@@ -691,34 +832,82 @@
       };
     }
 
-    // The server connection dropped (Wi-Fi blip, tunnel hiccup...).
-    // Keep the camera on and rejoin the call automatically.
+    // The server connection dropped (Wi-Fi blip, tunnel hiccup, phone asleep...).
+    // Keep every video link that still works and keep trying the server.
     function reconnect(myGeneration) {
       clearInterval(keepAliveTimer);
-      for (const peerId of [...peers.keys()]) removePeer(peerId);
-      incomingChunks.clear();
+      clearTimeout(reconnectTimer);
+      if (socket) { socket.onclose = socket.onmessage = socket.onerror = null; try { socket.close(); } catch {} }
+      socket = null;
       myId = null;
+      incomingChunks.clear();
+      clearRebinds();
+      for (const entry of [...peers.values()]) {
+        if (entry.uid && videoLinkWorks(entry)) { if (entry.id !== null) holdPeer(entry); }
+        else removePeer(entry.key);
+      }
       refreshCount();
-      if (++reconnectAttempts > 5) return leaveCall("Lost connection to the server. Join again.", "error");
-      setStatus(`Reconnecting... (try ${reconnectAttempts} of 5)`, "connecting");
-      setTimeout(() => { if (myGeneration === generation) connectSignaling(myGeneration); }, 2000);
+      if (!lostSince) lostSince = Date.now();
+      reconnectAttempts++;
+      // Give up only when nobody is on video with us and the server has been gone for 2 minutes.
+      if (!peers.size && Date.now() - lostSince > 120000) return leaveCall("Lost connection to the server. Join again.", "error");
+      setStatus(peers.size ? "Live. Reconnecting to the server..." : `Reconnecting... (try ${reconnectAttempts})`, "connecting");
+      const wait = Math.min(1000 * reconnectAttempts, 5000);   // 1 s, 2 s, 3 s ... then every 5 s
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (myGeneration === generation) connectSignaling(myGeneration);
+      }, wait);
+    }
+
+    // Try the server right away (phone unlocked, Wi-Fi back) instead of waiting.
+    function retryServerNow() {
+      if (!stream || !reconnectTimer) return;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      connectSignaling(generation);
     }
 
     // Cloudflare closes a WebSocket after ~100 s without data, so say "ping"
-    // every 25 s. The server sees it is addressed to ourselves and ignores it.
+    // every 25 s. The server sends it straight back. If the echoes stop, the
+    // connection is dead even if the browser hasn't noticed (common on phones).
     function startKeepAlive() {
       clearInterval(keepAliveTimer);
       keepAliveTimer = setInterval(() => {
-        if (socket && socket.readyState === WebSocket.OPEN && myId !== null) {
-          socket.send(JSON.stringify({ type: "ping", to: myId, from: myId }));
-        }
+        if (!socket || socket.readyState !== WebSocket.OPEN || myId === null) return;
+        if (lastPong && Date.now() - lastPong > 70000) return reconnect(generation);
+        socket.send(JSON.stringify({ type: "ping", to: myId, from: myId }));
       }, 25000);
     }
 
+    // Keep a phone's screen on during the call (a sleeping phone drops the call).
+    async function keepScreenOn() {
+      if (!stream || !("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+      try { wakeLock = await navigator.wakeLock.request("screen"); } catch { wakeLock = null; }
+    }
+
+    function letScreenSleep() {
+      if (wakeLock) wakeLock.release().catch(() => {});
+      wakeLock = null;
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible" || !stream) return;
+      keepScreenOn();           // the screen lock is released whenever the page is hidden
+      retryServerNow();
+    });
+    window.addEventListener("online", retryServerNow);
+
     function leaveCall(text, state) {
+      sendToAll({ type: "bye" });          // so everyone removes your tile right away
       generation++;
       clearInterval(keepAliveTimer);
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      clearRebinds();
+      letScreenSleep();
       reconnectAttempts = 0;
+      lostSince = 0;
+      lastPong = 0;
       if (socket) { socket.onclose = null; socket.close(); }
       socket = null;
       for (const peerId of [...peers.keys()]) removePeer(peerId);
@@ -756,7 +945,7 @@
     function shareMediaState() {
       setTileMedia(localTile, micOn(), videoOn());
       localTile.dataset.sharing = screenTrack ? "on" : "off";
-      for (const peerId of peers.keys()) sendTo(peerId, { type: "media" });
+      sendToAll({ type: "media" });
     }
 
     micBtn.addEventListener("click", () => {
@@ -825,7 +1014,7 @@
       event.preventDefault();
       const text = chatInput.value.trim();
       if (!text || myId === null) return;
-      for (const peerId of peers.keys()) sendTo(peerId, { type: "chat", text });
+      sendToAll({ type: "chat", text });
       addChatMessage("You", text, true);
       chatInput.value = "";
     });
@@ -864,7 +1053,7 @@
       setReactMenuOpen(false);
       if (myId === null) return;
       showReaction(localTile, emoji);
-      for (const peerId of peers.keys()) sendTo(peerId, { type: "reaction", emoji });
+      sendToAll({ type: "reaction", emoji });
     }
 
     reactBtn.addEventListener("click", event => {
