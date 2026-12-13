@@ -1,4 +1,4 @@
-# [App Name]: Multi-Participant WebRTC & WebSocket Video Calling with BSL
+# Sync King: Multi-Participant WebRTC & WebSocket Video Calling with BSL
 
 A no-login group video calling app for up to **5 participants**, built on **Bonezegei Scripting Language (BSL) v1.3.4**.
 The BSL server (`app.bzg`) handles WebSocket signaling, and each browser (`public/index.html`) connects to every other browser in a WebRTC mesh.
