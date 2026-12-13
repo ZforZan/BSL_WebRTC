@@ -251,6 +251,8 @@
     const peers = new Map();          // peerId -> { pc, queue, tile, name, audio, video }
     let messages = Promise.resolve(); // handle server messages one at a time
     let generation = 0;               // changes on every Join/Leave so old work is ignored
+    let reconnectAttempts = 0;        // >0 while we are rejoining after a dropped connection
+    let keepAliveTimer = null;        // sends a small "ping" so tunnels don't close a quiet connection
 
     function setStatus(text, state) {
       statusEl.textContent = text;
@@ -395,6 +397,7 @@
     // =========================================================
     async function handleMessage(text, myGeneration) {
       if (myGeneration !== generation) return;
+      if (text === "full" && reconnectAttempts > 0) { socket.close(); return; } // old seat not freed yet: try again
       if (text === "full") return leaveCall(`Call is full (${MAX_PEOPLE} people). Try again later.`, "error");
       if (text === "invalid-path") return leaveCall("Invalid signaling endpoint.", "error");
 
@@ -403,6 +406,8 @@
 
       if (msg.type === "welcome") {               // I'm in. Call everyone already here.
         myId = msg.id;
+        reconnectAttempts = 0;
+        startKeepAlive();
         refreshCount();
         setStatus(msg.peers.length ? "Connecting..." : "Live, waiting for others", msg.peers.length ? "connecting" : "live");
         for (const peerId of msg.peers) await callPeer(peerId, myGeneration);
@@ -479,27 +484,58 @@
         setTileMedia(localTile, true, true);
         document.body.classList.add("in-call");
         micBtn.disabled = camBtn.disabled = leaveBtn.disabled = false;
-
-        const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-        socket = new WebSocket(`${protocol}//${location.host}/signal`);
-        socket.onopen = () => setStatus("Joining...", "connecting");
-        socket.onmessage = event => {
-          messages = messages
-            .then(() => handleMessage(event.data, myGeneration))
-            .catch(error => console.error("Signaling error:", error));
-        };
-        socket.onerror = () => setStatus("Can't reach the server", "error");
-        socket.onclose = () => {
-          if (myGeneration === generation) leaveCall("Disconnected from the server. Join again.", "error");
-        };
+        connectSignaling(myGeneration);
       } catch (error) {
         console.error("Could not start call:", error);
         if (myGeneration === generation) leaveCall("Camera or microphone blocked", "error");
       }
     });
 
+    // Open (or re-open) the WebSocket to the BSL server.
+    function connectSignaling(myGeneration) {
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${protocol}//${location.host}/signal`);
+      socket = ws;
+      ws.onopen = () => setStatus(reconnectAttempts ? "Reconnecting..." : "Joining...", "connecting");
+      ws.onmessage = event => {
+        messages = messages
+          .then(() => handleMessage(event.data, myGeneration))
+          .catch(error => console.error("Signaling error:", error));
+      };
+      ws.onerror = () => setStatus("Can't reach the server", "error");
+      ws.onclose = () => {
+        if (myGeneration === generation && socket === ws) reconnect(myGeneration);
+      };
+    }
+
+    // The server connection dropped (Wi-Fi blip, tunnel hiccup...).
+    // Keep the camera on and rejoin the call automatically.
+    function reconnect(myGeneration) {
+      clearInterval(keepAliveTimer);
+      for (const peerId of [...peers.keys()]) removePeer(peerId);
+      incomingChunks.clear();
+      myId = null;
+      refreshCount();
+      if (++reconnectAttempts > 5) return leaveCall("Lost connection to the server. Join again.", "error");
+      setStatus(`Reconnecting... (try ${reconnectAttempts} of 5)`, "connecting");
+      setTimeout(() => { if (myGeneration === generation) connectSignaling(myGeneration); }, 2000);
+    }
+
+    // Cloudflare closes a WebSocket after ~100 s without data, so say "ping"
+    // every 25 s. The server sees it is addressed to ourselves and ignores it.
+    function startKeepAlive() {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = setInterval(() => {
+        if (socket && socket.readyState === WebSocket.OPEN && myId !== null) {
+          socket.send(JSON.stringify({ type: "ping", to: myId, from: myId }));
+        }
+      }, 25000);
+    }
+
     function leaveCall(text, state) {
       generation++;
+      clearInterval(keepAliveTimer);
+      reconnectAttempts = 0;
       if (socket) { socket.onclose = null; socket.close(); }
       socket = null;
       for (const peerId of [...peers.keys()]) removePeer(peerId);
