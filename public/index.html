@@ -221,12 +221,16 @@
     </button>
   </footer>
 
+  <!-- Optional TURN relay settings from turn-config.js (not in GitHub). -->
+  <script src="/turn-config.js"></script>
   <script>
     // =========================================================
     // SETTINGS
     // =========================================================
     const MAX_PEOPLE = 5;
-    const iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+    // STUN finds a direct path. TURN (from turn-config.js) relays the video
+    // when the networks block a direct connection ("Connection failed").
+    const iceServers = [{ urls: "stun:stun.l.google.com:19302" }].concat(window.TURN_SERVERS || []);
 
     // =========================================================
     // PAGE ELEMENTS
