@@ -110,13 +110,29 @@ $ bzg run
 
 ## 5. Application Screenshots
 
-![Lobby](screenshots/lobby.png)
-![Live call with all members](screenshots/live-call.png)
-![Muted microphone and camera-off states](screenshots/muted.png)
+**Lobby:** join with just a display name, no account or login.
+
+![Lobby page](Lobby%20Page.png)
+
+**Live call with chat (light mode):** four members connected at once. A member with the camera off is shown with their initials, and the chat drawer is open on the right.
+
+![Live call with chat](Chat.png)
+
+**Emoji reactions:** the React menu is open, and reactions float on the senders' video tiles.
+
+![Emoji reactions](Reactions.png)
+
+**Screen sharing:** one member presents a browser tab, and their tile shows a "Presenting" tag.
+
+![Screen sharing](Sharescreen.png)
+
+**Dark mode:** the same call after switching the theme with the sun/moon button.
+
+![Dark mode](Light_Dark.png)
 
 ## Demo Video
 
-[Link to the test video]
+[Watch the full-group test video on Google Drive](https://drive.google.com/file/d/1k7T-adxe59-Tr3nvkIq5za54Iqm3lQZl/view?usp=sharing)
 
 ## Security
 
